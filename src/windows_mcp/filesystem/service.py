@@ -22,6 +22,62 @@ from windows_mcp.filesystem.views import (
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
+RECYCLED_NOTE = 'sent to the Recycle Bin, recoverable from there'
+
+
+class RecycleError(Exception):
+    """An item could not be sent to the Recycle Bin; nothing was deleted."""
+
+
+def _is_network_path(path: Path) -> bool:
+    """True for UNC paths and mapped network drives, which have no Recycle Bin."""
+    text = str(path)
+    if text.startswith('\\\\'):
+        return True
+    import win32file
+
+    drive = path.drive
+    return bool(drive) and win32file.GetDriveType(drive + '\\') == win32file.DRIVE_REMOTE
+
+
+def _recycle(path: Path) -> None:
+    """Send a file or directory to the Windows Recycle Bin, never deleting it outright.
+
+    Uses SHFileOperation with FOF_ALLOWUNDO, which Microsoft documents as sending
+    the item to the Recycle Bin when the path is fully qualified.
+    FOF_WANTNUKEWARNING makes Windows ask the user before any permanent deletion
+    instead of doing it silently. Raises RecycleError on failure or cancellation.
+    """
+    path = Path(path).resolve()
+    if _is_network_path(path):
+        raise RecycleError(
+            f'{path} is on a network location, which has no Recycle Bin. '
+            'Delete it manually if that is really intended.'
+        )
+    from win32com.shell import shell, shellcon
+
+    flags = (
+        shellcon.FOF_ALLOWUNDO
+        | shellcon.FOF_NOCONFIRMATION
+        | shellcon.FOF_SILENT
+        | shellcon.FOF_NOERRORUI
+        | shellcon.FOF_WANTNUKEWARNING
+    )
+    # The path list must end with a double null; the extra '\0' guarantees it.
+    result, aborted = shell.SHFileOperation((0, shellcon.FO_DELETE, str(path) + '\0', None, flags))
+    if result != 0:
+        raise RecycleError(f'Windows refused to recycle {path} (code {result:#x}).')
+    if aborted or path.exists() or path.is_symlink():
+        raise RecycleError(f'Sending {path} to the Recycle Bin was cancelled.')
+
+
+def _recycle_existing(dst: Path) -> str:
+    """Recycle an existing destination before it is replaced; return a note for the result."""
+    if not (dst.exists() or dst.is_symlink()):
+        return ''
+    _recycle(dst)
+    return f' (previous {dst.name} {RECYCLED_NOTE})'
+
 
 def read_file(path: str, offset: int | None = None, limit: int | None = None, encoding: str = 'utf-8') -> str:
     """Read the contents of a text file."""
@@ -94,18 +150,21 @@ def copy_path(source: str, destination: str, overwrite: bool = False) -> str:
     if dst.exists() and not overwrite:
         return f'Error: Destination already exists: {dst}. Set overwrite=True to replace.'
 
+    if dst == src:
+        return f'Error: Source and destination are the same: {src}'
+
     try:
+        if not (src.is_file() or src.is_dir()):
+            return f'Error: Unsupported file type: {src}'
+        replaced = _recycle_existing(dst)
         if src.is_file():
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(str(src), str(dst))
-            return f'Copied file: {src} -> {dst}'
-        elif src.is_dir():
-            if dst.exists() and overwrite:
-                shutil.rmtree(str(dst))
-            shutil.copytree(str(src), str(dst))
-            return f'Copied directory: {src} -> {dst}'
-        else:
-            return f'Error: Unsupported file type: {src}'
+            return f'Copied file: {src} -> {dst}{replaced}'
+        shutil.copytree(str(src), str(dst))
+        return f'Copied directory: {src} -> {dst}{replaced}'
+    except RecycleError as e:
+        return f'Error: destination not replaced, nothing was copied. {e}'
     except PermissionError:
         msg = 'Error: Permission denied.'
         if not is_elevated():
@@ -126,15 +185,16 @@ def move_path(source: str, destination: str, overwrite: bool = False) -> str:
     if dst.exists() and not overwrite:
         return f'Error: Destination already exists: {dst}. Set overwrite=True to replace.'
 
+    if dst == src:
+        return f'Error: Source and destination are the same: {src}'
+
     try:
         dst.parent.mkdir(parents=True, exist_ok=True)
-        if dst.exists() and overwrite:
-            if dst.is_dir():
-                shutil.rmtree(str(dst))
-            else:
-                dst.unlink()
+        replaced = _recycle_existing(dst)
         shutil.move(str(src), str(dst))
-        return f'Moved: {src} -> {dst}'
+        return f'Moved: {src} -> {dst}{replaced}'
+    except RecycleError as e:
+        return f'Error: destination not replaced, nothing was moved. {e}'
     except PermissionError:
         msg = 'Error: Permission denied.'
         if not is_elevated():
@@ -145,27 +205,46 @@ def move_path(source: str, destination: str, overwrite: bool = False) -> str:
 
 
 def delete_path(path: str, recursive: bool = False) -> str:
-    """Delete a file or directory."""
+    """Send a file or directory to the Recycle Bin.
+
+    A symbolic link or junction is removed itself (its target is left untouched).
+    """
+    link = Path(os.path.abspath(path))
+    try:
+        if link.is_symlink() or link.is_junction():
+            if link.is_dir():
+                os.rmdir(link)
+            else:
+                link.unlink()
+            return f'Removed link: {link} (its target was left untouched)'
+    except PermissionError:
+        msg = f'Error: Permission denied: {link}'
+        if not is_elevated():
+            msg += "\n\nHINT: This operation may require an elevated (Administrator) terminal."
+        return msg
+    except Exception as e:
+        return f'Error deleting: {e}'
+
     target = Path(path).resolve()
 
     if not target.exists():
         return f'Error: Path not found: {target}'
 
     try:
-        if target.is_file() or target.is_symlink():
-            target.unlink()
-            return f'Deleted file: {target}'
+        if target.is_file():
+            _recycle(target)
+            return f'Deleted file: {target} ({RECYCLED_NOTE})'
         elif target.is_dir():
             if not recursive:
                 # Check if directory is empty
                 if any(target.iterdir()):
                     return f'Error: Directory is not empty: {target}. Set recursive=True to delete non-empty directories.'
-                target.rmdir()
-            else:
-                shutil.rmtree(str(target))
-            return f'Deleted directory: {target}'
+            _recycle(target)
+            return f'Deleted directory: {target} ({RECYCLED_NOTE})'
         else:
             return f'Error: Unsupported file type: {target}'
+    except RecycleError as e:
+        return f'Error: nothing was deleted. {e}'
     except PermissionError:
         msg = f'Error: Permission denied: {target}'
         if not is_elevated():

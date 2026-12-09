@@ -66,6 +66,19 @@ for Windows has no COM interface and is not supported.
 - Mailboxes that are not in the Outlook profile (`GetSharedDefaultFolder`) are not
   reachable.
 
+### Deletions through the Recycle Bin (`filesystem/service.py`)
+- FileSystem `delete` sends files and directories to the Windows Recycle Bin
+  (`SHFileOperation` with `FOF_ALLOWUNDO`, from pywin32) instead of deleting them.
+- `copy` and `move` with `overwrite=True` send the existing destination to the
+  Recycle Bin before replacing it; copying or moving a path onto itself is refused.
+- `FOF_WANTNUKEWARNING` makes Windows ask on screen before any permanent deletion.
+  If recycling fails or is cancelled, nothing is deleted and the tool returns an
+  error: there is no fallback to permanent deletion.
+- Network paths (UNC or mapped drives) have no Recycle Bin and are refused.
+- A symbolic link or junction is removed itself; its target is never touched.
+- Not covered: `write` still overwrites a file in place, and PowerShell deletions
+  only go through the `powershell_deny` rules.
+
 ### Faster, private startup
 - Telemetry is **off by default** (set `ANONYMIZED_TELEMETRY=true` to opt in), and
   `posthog` is no longer imported unless telemetry is on.
