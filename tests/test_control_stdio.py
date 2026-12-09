@@ -19,7 +19,11 @@ from fastmcp.client.transports import StdioTransport
 async def test_disabled_stdio_background_command_and_status(tmp_path, policy):
     root = Path(__file__).resolve().parents[1]
     config = tmp_path / "config.toml"
-    config.write_text("[control]\nenabled = true\nidle_timeout_seconds = 25\n", encoding="utf-8")
+    # audit_log = "" keeps the test's calls out of the user's real audit log.
+    config.write_text(
+        '[control]\nenabled = true\nidle_timeout_seconds = 25\n\n[safeguards]\naudit_log = ""\n',
+        encoding="utf-8",
+    )
     before = {p.pid for p in psutil.Process().children(recursive=True)}
     transport = StdioTransport(
         command=sys.executable,

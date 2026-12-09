@@ -18,10 +18,28 @@ Every tool call passes through `SafeguardMiddleware` before it reaches the deskt
   `C:\Program Files`, `C:\Program Files (x86)` and `C:\ProgramData`, on drive roots,
   and deleting or moving the user profile folder.
 - **Registry**: refuses `set`/`delete` under `HKLM`, `HKCR` and `HKU`.
+  It also refuses changes to the per-user autostart keys `HKCU:\...\CurrentVersion\Run`
+  and `RunOnce` (any spelling of the path, and deleting a parent key), and PowerShell
+  writes to them.
+- **Email by PowerShell**: while `outlook_allow_send = false`, refuses Outlook automation
+  ending in `.Send()`, `Send-MailMessage`, `Net.Mail.SmtpClient`, `CDO.Message` and
+  Microsoft Graph `/sendMail`.
+- **Process**: refuses to kill a protected process (by name or PID), this server or the
+  processes that started it, and a kill by name when several processes share the name.
 - **Outlook**: drafts only; `send` is refused unless enabled.
 - **Audit log**: one JSON line per call in `~/.windows-mcp/audit.jsonl`
-  (`ok`, `blocked` or `error`). Message bodies and file contents are logged as a
-  character count only.
+  (`ok`, `blocked` or `error`), readable only by the account running the server.
+  - `audit_detail = "minimal"` (default) keeps what explains a decision: tool, mode,
+    file and registry paths. PowerShell commands become length, SHA-256 and first
+    word; Outlook addresses, subjects and queries become lengths; Scrape URLs keep
+    only scheme and host; every other text becomes its length, including fields of
+    tools added later.
+  - `audit_detail = "full"` keeps arguments for diagnosis (message bodies and file
+    contents still as a character count).
+  - In both levels, values after recognised secrets (`password=`, `-Password`,
+    `-Credential`, `Authorization`/`Bearer`, `ConvertTo-SecureString`, `sk-…`,
+    `user:pass@`) are written as `<masqué>`.
+  - The file rotates to `audit.1.jsonl` … once it would exceed `audit_max_bytes`.
 
 These are guardrails against mistakes and prompt-injected instructions, not a
 sandbox: a deliberately obfuscated script can still get past pattern matching.
@@ -30,6 +48,23 @@ sandbox: a deliberately obfuscated script can still get past pattern matching.
 Mail and calendar through the **classic** Outlook desktop app (COM). Modes:
 `search`, `read`, `draft`, `reply`, `send`, `calendar`, `folders`. The new Outlook
 for Windows has no COM interface and is not supported.
+
+- Every mailbox of the profile: `mailbox` (display name or address) on `search`,
+  `calendar`, `folders`, `read`, `reply`, `send`; a folder path may also start with
+  the mailbox name. `search` returns the mailbox's StoreID, which `read`, `reply`
+  and `send` accept as `store_id` for messages outside the main mailbox.
+- `draft` takes `account` (a sending account of the profile) or `mailbox` (another
+  mailbox opened in Outlook, such as a delegated one). With `mailbox` the draft is
+  placed in that mailbox's Drafts and marked as sent on its behalf; Exchange
+  permissions decide "on behalf of" or "as". The text goes above the default
+  signature Outlook inserts, image-only signatures included.
+- Observed on a delegated Exchange mailbox: `Items.Add` on its Drafts saves the item
+  in the main mailbox's Drafts, so the draft is moved afterwards. The signature is
+  the default one of the profile, not one specific to the delegated mailbox.
+- `folders` reports a refused mailbox or folder and carries on with the others.
+- COM failures come back as a readable error with the likely cause.
+- Mailboxes that are not in the Outlook profile (`GetSharedDefaultFolder`) are not
+  reachable.
 
 ### Faster, private startup
 - Telemetry is **off by default** (set `ANONYMIZED_TELEMETRY=true` to opt in), and
@@ -51,6 +86,14 @@ allowed_write_roots = []                # non-empty: FileSystem may write only h
 protect_machine_registry = true
 outlook_allow_send = false
 audit_log = '~/.windows-mcp/audit.jsonl' # "" disables the audit log
+audit_detail = "minimal"                # or "full"
+audit_max_bytes = 1048576               # rotate above this size (at least 65536)
+audit_keep = 3                          # archives kept; 0 starts a fresh file
+protected_processes = ['explorer.exe', 'OUTLOOK.EXE', 'claude.exe', 'Docker Desktop.exe',
+  'csrss.exe', 'lsass.exe', 'winlogon.exe', 'wininit.exe', 'services.exe', 'smss.exe',
+  'svchost.exe', 'dwm.exe']                # ".exe" optional, any case
+protected_user_registry_keys = ['HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
+  'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce']  # [] disables
 ```
 
 ## Install in Claude Desktop

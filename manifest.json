@@ -165,7 +165,7 @@
     },
     {
       "name": "Outlook",
-      "description": "Searches, reads and drafts email and lists calendar events in the classic Outlook desktop app. Sending is disabled unless enabled in the safeguards config."
+      "description": "Searches, reads and drafts email and lists calendar events across every mailbox of the classic Outlook desktop app, with a choice of sending account. Sending is disabled unless enabled in the safeguards config."
     }
   ],
   "compatibility": {

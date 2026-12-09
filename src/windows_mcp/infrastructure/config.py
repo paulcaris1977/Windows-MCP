@@ -79,6 +79,53 @@ class SafeguardsConfig:
     outlook_allow_send: bool = False
     # Append one JSON line per tool call to this file ("" disables auditing).
     audit_log: str = str(Path("~/.windows-mcp/audit.jsonl").expanduser())
+    # "minimal" keeps only what explains a decision; "full" keeps arguments (secrets masked).
+    audit_detail: str = "minimal"
+    # Rotate the audit log once it would exceed this size, keeping audit_keep archives.
+    audit_max_bytes: int = 1024 * 1024
+    audit_keep: int = 3
+    # Process names (".exe" optional, any case) that Process kill refuses, by name or PID.
+    # The server itself and its parent processes are always protected.
+    protected_processes: list[str] = field(
+        default_factory=lambda: list(DEFAULT_PROTECTED_PROCESSES)
+    )
+    # Per-user registry keys that Registry set/delete (and PowerShell writes) may not change.
+    protected_user_registry_keys: list[str] = field(
+        default_factory=lambda: list(DEFAULT_PROTECTED_USER_REGISTRY_KEYS)
+    )
+
+
+DEFAULT_PROTECTED_PROCESSES = (
+    # The user's working applications.
+    "explorer.exe",
+    "OUTLOOK.EXE",
+    "claude.exe",
+    "Docker Desktop.exe",
+    # Windows processes whose end crashes Windows or closes the session.
+    "csrss.exe",
+    "lsass.exe",
+    "winlogon.exe",
+    "wininit.exe",
+    "services.exe",
+    "smss.exe",
+    "svchost.exe",
+    "dwm.exe",
+)
+# The per-user keys documented by Microsoft ("Run and RunOnce Registry Keys").
+DEFAULT_PROTECTED_USER_REGISTRY_KEYS = (
+    r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run",
+    r"HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce",
+)
+
+_SAFEGUARD_LISTS = (
+    "powershell_deny",
+    "protected_paths",
+    "allowed_write_roots",
+    "protected_processes",
+    "protected_user_registry_keys",
+)
+AUDIT_DETAIL_LEVELS = ("minimal", "full")
+AUDIT_MIN_BYTES = 64 * 1024
 
 
 @dataclass
@@ -239,7 +286,7 @@ def load_config(path: Path | None) -> WindowsMCPConfig:
     ):
         if key in safeguards:
             setattr(cfg.safeguards, key, _strict_bool(safeguards[key], f"safeguards.{key}"))
-    for key in ("powershell_deny", "protected_paths", "allowed_write_roots"):
+    for key in _SAFEGUARD_LISTS:
         if key in safeguards:
             setattr(cfg.safeguards, key, _list_of_strings(safeguards[key], f"safeguards.{key}"))
     for pattern in cfg.safeguards.powershell_deny:
@@ -250,6 +297,21 @@ def load_config(path: Path | None) -> WindowsMCPConfig:
     if "audit_log" in safeguards:
         raw = _strict_string(safeguards["audit_log"], "safeguards.audit_log")
         cfg.safeguards.audit_log = str(Path(raw).expanduser()) if raw else ""
+    if "audit_detail" in safeguards:
+        detail = _strict_string(safeguards["audit_detail"], "safeguards.audit_detail")
+        if detail not in AUDIT_DETAIL_LEVELS:
+            raise ValueError(f"safeguards.audit_detail must be one of {AUDIT_DETAIL_LEVELS}")
+        cfg.safeguards.audit_detail = detail
+    if "audit_max_bytes" in safeguards:
+        max_bytes = _strict_int(safeguards["audit_max_bytes"], "safeguards.audit_max_bytes")
+        if max_bytes < AUDIT_MIN_BYTES:
+            raise ValueError(f"safeguards.audit_max_bytes must be at least {AUDIT_MIN_BYTES}")
+        cfg.safeguards.audit_max_bytes = max_bytes
+    if "audit_keep" in safeguards:
+        keep = _strict_int(safeguards["audit_keep"], "safeguards.audit_keep")
+        if keep < 0:
+            raise ValueError("safeguards.audit_keep must be 0 or more")
+        cfg.safeguards.audit_keep = keep
 
     cfg.source_path = path
     return cfg
@@ -325,12 +387,17 @@ def write_config(cfg: WindowsMCPConfig, path: Path) -> None:
     ):
         if getattr(sg, key) != getattr(default_sg, key):
             safeguard_lines.append(f"{key} = {str(getattr(sg, key)).lower()}")
-    for key in ("powershell_deny", "protected_paths", "allowed_write_roots"):
+    for key in _SAFEGUARD_LISTS:
         if getattr(sg, key) != getattr(default_sg, key):
             items = ", ".join(json.dumps(item) for item in getattr(sg, key))
             safeguard_lines.append(f"{key} = [{items}]")
     if sg.audit_log != default_sg.audit_log:
         safeguard_lines.append(f"audit_log = {json.dumps(sg.audit_log)}")
+    if sg.audit_detail != default_sg.audit_detail:
+        safeguard_lines.append(f'audit_detail = "{sg.audit_detail}"')
+    for key in ("audit_max_bytes", "audit_keep"):
+        if getattr(sg, key) != getattr(default_sg, key):
+            safeguard_lines.append(f"{key} = {getattr(sg, key)}")
     if safeguard_lines:
         lines += ["[safeguards]", *safeguard_lines, ""]
 

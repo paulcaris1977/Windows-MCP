@@ -74,6 +74,20 @@ STARTUP_TIMEOUT = 60.0
 SERVER_ARGS = ["-m", "windows_mcp", "serve", "--transport", "stdio"]
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _isolated_config(tmp_path_factory):
+    """Run the server on a throwaway config, not the user's ~/.windows-mcp one.
+
+    Without it the server reads the user's real config.toml and appends the
+    test's tool calls to the user's real audit log.
+    """
+    config = tmp_path_factory.mktemp("stdio-config") / "config.toml"
+    config.write_text('[safeguards]\naudit_log = ""\n', encoding="utf-8")
+    SERVER_ARGS.extend(["--config", str(config)])
+    yield
+    del SERVER_ARGS[-2:]
+
+
 def _server_env() -> dict[str, str]:
     """Environment for the server subprocess.
 
